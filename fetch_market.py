@@ -19,6 +19,7 @@ TOKEN = os.environ["GIST_TOKEN"]
 GIST_ID = os.environ["GIST_ID"]
 PORTFOLIO_FILE = "portfolio_tracker_data.json"
 MARKET_FILE = "portfolio_market.json"
+WIDGET_FILE = "portfolio_widget.json"   # small summary for the Android widget
 API = f"https://api.github.com/gists/{GIST_ID}"
 HDR = {
     "Authorization": f"Bearer {TOKEN}",
@@ -179,6 +180,99 @@ def fetch_cnb(start, old):
     return out
 
 
+def widget_summary(port, market):
+    """Small summary for the Android widget, computed like the app:
+    each lot with its own buy rate (buyForex, else ECB on the buy date), value at today's rate,
+    day/week change incl. the currency move (the app's default 'fx impact' mode)."""
+    ecb_data = market.get("ecb") or {}
+    ecb_keys = sorted(ecb_data)
+
+    def ecb(date, cur):
+        if cur == "USD":
+            return 1.0
+        lo, hi, best = 0, len(ecb_keys) - 1, -1
+        while lo <= hi:
+            m = (lo + hi) // 2
+            if ecb_keys[m] <= date:
+                best, lo = m, m + 1
+            else:
+                hi = m - 1
+        return ecb_data[ecb_keys[best]].get(cur) if best >= 0 else None
+
+    today = TODAY.isoformat()
+    fx = ecb(today, "CZK") or 24.0
+    prices = market.get("prices") or {}
+
+    def usd(close, cur, date):
+        return close if cur == "USD" else close / (ecb(date, cur) or 1)
+
+    pos = {}
+    for b in port.get("buys", []):
+        t, sh = b.get("ticker"), float(b.get("shares") or 0)
+        if not t or sh <= 0:
+            continue
+        p = prices.get(t) or {}
+        px, cur = p.get("px") or [], p.get("cur") or "USD"
+        price = usd(px[-1][1], cur, today) if px else (b.get("lastPriceUSD") or b.get("buyPrice") or 0)
+        bfx = b.get("buyForex") or ecb(b.get("buyDate") or today, "CZK") or fx
+        cost_usd = sh * float(b.get("buyPrice") or 0)
+        m = pos.setdefault(t, {"t": t, "name": b.get("company") or t, "shares": 0.0, "costCZK": 0.0, "valCZK": 0.0, "valUSD": 0.0})
+        m["shares"] += sh
+        m["costCZK"] += cost_usd * bfx + float(b.get("feeCZK") or 0)
+        m["valUSD"] += sh * price
+        m["valCZK"] += sh * price * fx
+
+    tot = {"valCZK": 0.0, "costCZK": 0.0, "dayCZK": 0.0, "weekCZK": 0.0}
+    last_date = None
+    for t, m in pos.items():
+        tot["valCZK"] += m["valCZK"]
+        tot["costCZK"] += m["costCZK"]
+        p = prices.get(t) or {}
+        px, cur = p.get("px") or [], p.get("cur") or "USD"
+        m["dayPct"] = m["dayCZK"] = m["weekCZK"] = None
+        if len(px) >= 2:
+            d_last, c_last = px[-1]
+            d_prev, c_prev = px[-2]
+            wk = (dt.date.fromisoformat(d_last) - dt.timedelta(days=7)).isoformat()
+            j = len(px) - 1
+            while j > 0 and px[j][0] > wk:
+                j -= 1
+            d_wk, c_wk = px[j]
+            then = lambda c, d: m["valCZK"] - m["shares"] * usd(c, cur, d) * (ecb(d, "CZK") or fx)
+            m["dayPct"] = (c_last / c_prev - 1) * 100
+            m["dayCZK"], m["weekCZK"] = then(c_prev, d_prev), then(c_wk, d_wk)
+            tot["dayCZK"] += m["dayCZK"]
+            tot["weekCZK"] += m["weekCZK"]
+            last_date = max(last_date or d_last, d_last)
+
+    # Value of today's holdings over the last 30 price days (for the chart)
+    days = sorted({d for m in pos.values() for d, _ in (prices.get(m["t"]) or {}).get("px", [])[-30:]})[-30:]
+    hist = []
+    for d in days:
+        v = 0.0
+        for t, m in pos.items():
+            p = prices.get(t) or {}
+            px, cur = p.get("px") or [], p.get("cur") or "USD"
+            close = next((c for dd, c in reversed(px) if dd <= d), None)
+            v += m["shares"] * (usd(close, cur, d) if close is not None else m["valUSD"] / m["shares"]) * (ecb(d, "CZK") or fx)
+        hist.append([d, round(v)])
+
+    r = lambda x: None if x is None else round(x, 2)
+    rows = sorted(pos.values(), key=lambda m: -m["valCZK"])
+    return {
+        "updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="minutes"),
+        "date": last_date,
+        "czkPerUsd": round(fx, 4),
+        "valCZK": round(tot["valCZK"]), "costCZK": round(tot["costCZK"]),
+        "gainCZK": round(tot["valCZK"] - tot["costCZK"]),
+        "dayCZK": round(tot["dayCZK"]), "weekCZK": round(tot["weekCZK"]),
+        "dayPct": r(tot["dayCZK"] / (tot["valCZK"] - tot["dayCZK"]) * 100) if tot["valCZK"] - tot["dayCZK"] else None,
+        "positions": [{"t": m["t"], "name": m["name"], "valCZK": round(m["valCZK"]), "gainCZK": round(m["valCZK"] - m["costCZK"]),
+                       "dayPct": r(m["dayPct"]), "dayCZK": None if m["dayCZK"] is None else round(m["dayCZK"])} for m in rows],
+        "hist": hist,
+    }
+
+
 def main():
     r = requests.get(API, headers=HDR, timeout=30)
     if r.status_code == 404:
@@ -210,7 +304,12 @@ def main():
         "ecb": ecb,
         "cnb": cnb,
     }
-    body = {"files": {MARKET_FILE: {"content": json.dumps(market, separators=(",", ":"))}}}
+    files = {MARKET_FILE: {"content": json.dumps(market, separators=(",", ":"))}}
+    try:
+        files[WIDGET_FILE] = {"content": json.dumps(widget_summary(port, market), ensure_ascii=False, separators=(",", ":"))}
+    except Exception as e:  # noqa: BLE001 – the widget summary must never stop the market update
+        log(f"Souhrn pro widget selhal: {e}")
+    body = {"files": files}
     requests.patch(API, headers=HDR, json=body, timeout=120).raise_for_status()
     log(f"Uloženo: {len(prices)} tickerů, {len(missing)} bez dat")
 
